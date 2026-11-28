@@ -1,11 +1,17 @@
 {
-  "name": "NS Controller Guard",
+  "name": "Controller Pairing Utility",
   "author": "jake",
-  "flags": ["root"],
+  "flags": [
+    "root"
+  ],
   "api_version": 1,
   "publish": {
-    "tags": ["bluetooth", "controllers", "root"],
-    "description": "Toggle ns-controller-guard pairing scan from the Quick Access Menu.",
+    "tags": [
+      "bluetooth",
+      "controllers",
+      "root"
+    ],
+    "description": "Manage Bluetooth gamepad pairing, custom aliases, favorites, and auto-cleanup from the Quick Access Menu.",
     "image": ""
   }
 }

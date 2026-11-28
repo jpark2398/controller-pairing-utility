@@ -1,0 +1,14 @@
+{
+  "controllers": {
+    "AA:BB:CC:DD:EE:01": {
+      "alias": "SN30 Pro #1 (NS-Input)",
+      "remove_on_disconnect": true,
+      "favorite": true
+    },
+    "AA:BB:CC:DD:EE:02": {
+      "alias": "SN30 Pro #1 (X-Input)",
+      "remove_on_disconnect": false,
+      "favorite": false
+    }
+  }
+}

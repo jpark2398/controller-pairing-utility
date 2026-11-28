@@ -1,7 +1,7 @@
 {
-  "name": "ns-controller-guard",
+  "name": "controller-pairing-utility",
   "version": "0.1.0",
-  "description": "Decky Loader toggle and BlueZ pairing guard for Switch-mode controllers on Realtek adapters",
+  "description": "Decky Loader plugin, desktop GUI, and BlueZ pairing daemon for Bluetooth gamepads on Linux",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

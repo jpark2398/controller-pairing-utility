@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import pathlib
 import pty
@@ -9,13 +10,10 @@ import sys
 import termios
 import time
 
-TARGET_ALIASES = {
-    "E4:17:D8:59:01:7A": "SN30 Pro #1 (NS-Input) - Green",
-    "E4:17:D8:33:02:37": "SN30 Pro #2 (NS-Input) - Gray",
-    "E4:17:D8:38:55:7E": "SN30 Pro #3 (NS-Input) - Gray",
-    "E4:17:D8:79:31:5B": "SN30 Pro #4 (NS-Input) - Gray",
-}
-TARGET_MACS = set(TARGET_ALIASES.keys())
+CONFIG_PATH = pathlib.Path("/etc/controller-pairing-utility/controllers.json")
+OPEN_FILE = pathlib.Path("/run/controller-pairing-utility/open_until")
+HID_DEV_DIR = pathlib.Path("/sys/bus/hid/devices")
+HID_BIND_PATH = pathlib.Path("/sys/bus/hid/drivers/nintendo/bind")
 
 ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[a-zA-Z]")
 PROMPT_RE = re.compile(r"^\[[^\]]+\][>#]\s*")
@@ -23,8 +21,25 @@ DEV_EVENT_RE = re.compile(
     r"\[(NEW|CHG)\]\s+Device\s+([0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2})\s*(.*)",
     re.IGNORECASE,
 )
-HID_DEV_DIR = pathlib.Path("/sys/bus/hid/devices")
-HID_BIND_PATH = pathlib.Path("/sys/bus/hid/drivers/nintendo/bind")
+GAMEPAD_NAME_HINTS = (
+    "pro controller",
+    "joy-con",
+    "8bitdo",
+    "wireless controller",
+    "dualsense",
+    "xbox",
+    "gamepad",
+    "stadia",
+)
+IGNORED_ICONS = (
+    "input-keyboard",
+    "input-mouse",
+    "audio-headset",
+    "audio-headphones",
+    "audio-card",
+    "phone",
+    "computer",
+)
 
 def log(msg):
     print(msg, flush=True)
@@ -36,6 +51,18 @@ def strip_prompt(text):
             return updated
         text = updated
 
+def bt_powered():
+    try:
+        res = subprocess.run(
+            ["bluetoothctl", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return "Powered: yes" in res.stdout
+    except Exception:
+        return False
+
 def bt_info(mac):
     res = subprocess.run(
         ["bluetoothctl", "info", mac],
@@ -44,14 +71,50 @@ def bt_info(mac):
         timeout=5,
     )
     out = res.stdout
-    return {
+    info = {
         "exists": res.returncode == 0 and "Device " in out,
         "paired": "Paired: yes" in out,
         "connected": "Connected: yes" in out,
+        "name": "",
+        "alias": "",
+        "icon": "",
+        "dev_class": "",
+        "modalias": "",
     }
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Name: "):
+            info["name"] = s[6:].strip()
+        elif s.startswith("Alias: "):
+            info["alias"] = s[7:].strip()
+        elif s.startswith("Icon: "):
+            info["icon"] = s[6:].strip().lower()
+        elif s.startswith("Class: "):
+            info["dev_class"] = s[7:].split()[0].lower()
+        elif s.startswith("Modalias: "):
+            info["modalias"] = s[10:].strip().lower()
+    return info
 
-def set_alias(mac):
-    alias = TARGET_ALIASES.get(mac)
+def is_gamepad(info):
+    if info["icon"] in IGNORED_ICONS:
+        return False
+    if info["icon"] == "input-gaming":
+        return True
+    cls = info["dev_class"]
+    if cls.startswith("0x"):
+        try:
+            val = int(cls, 16)
+            major = (val >> 8) & 0x1F
+            minor = (val >> 2) & 0x3F
+            # Major 0x05 (Peripheral), Minor 0x01 (Joystick) or 0x02 (Gamepad)
+            if major == 0x05 and minor in (0x01, 0x02):
+                return True
+        except ValueError:
+            pass
+    name_l = info["name"].lower()
+    return any(h in name_l for h in GAMEPAD_NAME_HINTS)
+
+def set_alias(mac, alias):
     if not alias:
         return
     dev_path = "/org/bluez/hci0/dev_" + mac.replace(":", "_")
@@ -106,6 +169,48 @@ class BtGuard:
         self.connected = set()
         self.cooldown = {}
         self.attempted_hid = set()
+        self.controllers = {}
+        self.config_mtime = -1.0
+        self.was_open = False
+
+    def load_config(self, force=False):
+        if not CONFIG_PATH.exists():
+            self.controllers = {}
+            return
+        try:
+            mtime = CONFIG_PATH.stat().st_mtime
+            if not force and mtime == self.config_mtime:
+                return
+            data = json.loads(CONFIG_PATH.read_text())
+            raw = data.get("controllers", {})
+            parsed = {}
+            for mac, entry in raw.items():
+                m = mac.upper()
+                if isinstance(entry, str):
+                    parsed[m] = {"alias": entry, "remove_on_disconnect": True}
+                elif isinstance(entry, dict):
+                    parsed[m] = {
+                        "alias": str(entry.get("alias", "")),
+                        "remove_on_disconnect": bool(entry.get("remove_on_disconnect", True)),
+                    }
+            self.controllers = parsed
+            self.config_mtime = mtime
+            log(f"Loaded {len(self.controllers)} controller(s) from {CONFIG_PATH}")
+        except Exception as exc:
+            log(f"Failed to load {CONFIG_PATH}: {exc}")
+
+    def open_remaining(self):
+        if not OPEN_FILE.exists():
+            return 0.0
+        try:
+            until = float(OPEN_FILE.read_text().strip())
+            rem = until - time.time()
+            if rem <= 0:
+                OPEN_FILE.unlink(missing_ok=True)
+                return 0.0
+            return rem
+        except Exception:
+            return 0.0
 
     def send(self, cmd):
         os.write(self.master_fd, (cmd + chr(10)).encode())
@@ -153,6 +258,8 @@ class BtGuard:
 
     def set_scan(self, on):
         if on and not self.scanning:
+            if not bt_powered():
+                return
             self.send("scan on")
             self.scanning = True
         elif not on and self.scanning:
@@ -160,34 +267,38 @@ class BtGuard:
             self.scanning = False
 
     def startup_cleanup(self):
+        self.load_config(force=True)
         self.send("agent NoInputNoOutput")
         time.sleep(0.3)
         self.send("default-agent")
         time.sleep(0.3)
         self.read_lines(0.2)
-        for mac in sorted(TARGET_MACS):
+        for mac, cfg in sorted(self.controllers.items()):
             info = bt_info(mac)
             if info["connected"]:
                 self.connected.add(mac)
-                set_alias(mac)
+                if cfg["alias"]:
+                    set_alias(mac, cfg["alias"])
                 log(f"Startup: {mac} already connected")
-            elif info["exists"]:
+            elif info["exists"] and cfg["remove_on_disconnect"]:
                 log(f"Startup: removing stale disconnected entry {mac}")
                 self.send(f"remove {mac}")
                 time.sleep(0.4)
 
-    def pair_and_connect(self, mac):
+    def pair_and_connect(self, mac, info=None):
         now = time.monotonic()
         if now < self.cooldown.get(mac, 0):
             return
         self.cooldown[mac] = now + 10
 
-        info = bt_info(mac)
+        info = info or bt_info(mac)
         if info["connected"] and info["paired"]:
             self.connected.add(mac)
             return
 
-        log(f"Pairing mode detected for {mac} ({TARGET_ALIASES[mac]})")
+        cfg = self.controllers.get(mac)
+        label = cfg["alias"] if (cfg and cfg["alias"]) else (info["name"] or "Unknown Gamepad")
+        log(f"Pairing mode detected for {mac} ({label})")
 
         if info["paired"]:
             log(f"Clearing stale bond for {mac} while scanning...")
@@ -202,7 +313,9 @@ class BtGuard:
                 return
 
         self.set_scan(False)
-        time.sleep(0.4)
+        time.sleep(0.3)
+        self.send("default-agent")
+        time.sleep(0.2)
 
         log(f"Pairing {mac}...")
         self.send(f"pair {mac}")
@@ -230,7 +343,8 @@ class BtGuard:
 
         if (cres and "Connection successful" in cres) or bt_info(mac)["connected"]:
             self.connected.add(mac)
-            set_alias(mac)
+            if cfg and cfg["alias"]:
+                set_alias(mac, cfg["alias"])
             log(f"{mac} HID profile connected!")
             time.sleep(1.5)
             rebind_once(self.attempted_hid)
@@ -239,37 +353,70 @@ class BtGuard:
             self.send(f"remove {mac}")
 
     def handle_line(self, line):
+        if "Failed to start discovery" in line or "Powered: no" in line:
+            self.scanning = False
+
         m = DEV_EVENT_RE.search(line)
         if not m:
             return
         kind, mac, detail = m.group(1).upper(), m.group(2).upper(), m.group(3)
-        if mac not in TARGET_MACS:
+        cfg = self.controllers.get(mac)
+        open_mode = self.open_remaining() > 0
+
+        if not cfg and not open_mode:
             return
 
         if "Connected: yes" in detail:
-            self.connected.add(mac)
-            set_alias(mac)
-            log(f"Controller {mac} ({TARGET_ALIASES[mac]}) connected")
+            if cfg:
+                self.connected.add(mac)
+                if cfg["alias"]:
+                    set_alias(mac, cfg["alias"])
+                log(f"Controller {mac} ({cfg['alias']}) connected")
             return
 
         if "Connected: no" in detail:
             was_conn = mac in self.connected
             self.connected.discard(mac)
-            self.cooldown[mac] = time.monotonic() + 2
-            if was_conn or bt_info(mac)["exists"]:
-                log(f"Controller {mac} ({TARGET_ALIASES[mac]}) disconnected — removing stale BlueZ entry")
-                self.send(f"remove {mac}")
+            if cfg and cfg["remove_on_disconnect"]:
+                self.cooldown[mac] = time.monotonic() + 2
+                if was_conn or bt_info(mac)["exists"]:
+                    log(f"Controller {mac} ({cfg['alias']}) disconnected — removing stale BlueZ entry")
+                    self.send(f"remove {mac}")
             return
 
-        if mac not in self.connected and (kind == "NEW" or "RSSI:" in detail):
+        if mac in self.connected:
+            return
+
+        discovery_hit = kind == "NEW" or "RSSI:" in detail or "Icon: input-gaming" in detail
+        if not discovery_hit:
+            return
+
+        if cfg:
             self.pair_and_connect(mac)
+        elif open_mode:
+            info = bt_info(mac)
+            if is_gamepad(info):
+                self.pair_and_connect(mac, info=info)
 
     def run(self):
         self.startup_cleanup()
         next_toggle = time.monotonic()
+        next_cfg_check = time.monotonic()
         while self.proc.poll() is None:
             now = time.monotonic()
-            if len(self.connected) < len(TARGET_MACS):
+            if now >= next_cfg_check:
+                self.load_config()
+                next_cfg_check = now + 1.5
+
+            is_open = self.open_remaining() > 0
+            if is_open != self.was_open:
+                log("Open gamepad pairing mode ENABLED" if is_open else "Open gamepad pairing mode expired")
+                self.was_open = is_open
+
+            saved_connected = len(self.connected & set(self.controllers.keys()))
+            want_scan = is_open or (len(self.controllers) > 0 and saved_connected < len(self.controllers))
+
+            if want_scan:
                 if now >= next_toggle:
                     self.set_scan(not self.scanning)
                     next_toggle = now + (4.0 if self.scanning else 3.0)
