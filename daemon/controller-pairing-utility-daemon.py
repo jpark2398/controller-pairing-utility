@@ -19,7 +19,7 @@ HID_BIND_PATH = pathlib.Path("/sys/bus/hid/drivers/nintendo/bind")
 ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[a-zA-Z]")
 PROMPT_RE = re.compile(r"^\[[^\]]+\][>#]\s*")
 DEV_EVENT_RE = re.compile(
-    r"[(NEW|CHG)]\s+Device\s+([0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2})\s*(.*)",
+    r"\[(NEW|CHG)\]\s+Device\s+((?:[0-9A-F]{2}:){5}[0-9A-F]{2})\s*(.*)",
     re.IGNORECASE,
 )
 GAMEPAD_NAME_HINTS = (
@@ -369,7 +369,7 @@ class BtGuard:
             self.send(f"remove {mac}")
             rediscovered = self.wait_for(
                 lambda l: f"[NEW] Device {mac}" in l.upper(),
-                timeout=6.0,
+                timeout=12.0,
             )
             if not rediscovered:
                 log(f"Did not rediscover {mac} after remove; will retry next scan")
@@ -418,6 +418,7 @@ class BtGuard:
     def handle_line(self, line):
         if "Failed to start discovery" in line or "Powered: no" in line:
             self.scanning = False
+            log(f"Discovery warning: {line}")
 
         m = DEV_EVENT_RE.search(line)
         if not m:
@@ -503,7 +504,7 @@ class BtGuard:
             if want_scan:
                 if now >= next_toggle:
                     self.set_scan(not self.scanning)
-                    next_toggle = now + (4.0 if self.scanning else 3.0)
+                    next_toggle = now + (12.0 if self.scanning else 2.0)
             else:
                 self.set_scan(False)
 

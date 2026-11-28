@@ -540,7 +540,7 @@ def launch_gui(start_hidden=False):
             star_btn.setStyleSheet(
                 f"QPushButton {{ background: transparent; border: none; color: {star_color}; font-size: 14px; font-weight: 700; padding: 0px; }}"
             )
-            star_btn.clicked.connect(on_star if on_star else on_click)
+            star_btn.clicked.connect(lambda _checked=False: (on_star() if on_star else on_click()))
             row.addWidget(star_btn)
 
             name_lbl = QLabel(label)
