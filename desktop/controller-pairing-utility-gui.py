@@ -11,6 +11,7 @@ import time
 SERVICE = "controller-pairing-utility.service"
 CONFIG_PATH = pathlib.Path("/etc/controller-pairing-utility/controllers.json")
 OPEN_FILE = pathlib.Path("/run/controller-pairing-utility/open_until")
+SOCKET_NAME = "controller-pairing-utility-tray"
 
 GAMEPAD_NAME_HINTS = (
     "pro controller",
@@ -301,335 +302,465 @@ def delete_controller(mac):
         write_config(controllers)
 
 
-def launch_gui():
-    import tkinter as tk
+def launch_gui(start_hidden=False):
+    from PyQt6.QtCore import QObject, QPointF, Qt, QTimer, pyqtSignal
+    from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QDialog,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QMenu,
+        QPushButton,
+        QScrollArea,
+        QSystemTrayIcon,
+        QVBoxLayout,
+        QWidget,
+    )
 
-    class EditDialog(tk.Toplevel):
+    app = QApplication(sys.argv)
+    app.setApplicationName("Controller Pairing Utility")
+    app.setDesktopFileName("controller-pairing-utility")
+    app.setQuitOnLastWindowClosed(False)
+
+    # Single-instance check: focus existing tray app instead of spawning duplicates
+    probe = QLocalSocket()
+    probe.connectToServer(SOCKET_NAME)
+    if probe.waitForConnected(200):
+        probe.write(b"tray" if start_hidden else b"show")
+        probe.flush()
+        probe.waitForBytesWritten(200)
+        probe.disconnectFromServer()
+        sys.exit(0)
+
+    def build_icon(mode="idle", size=64):
+        pix = QPixmap(size, size)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        scale = size / 24.0
+        painter.scale(scale, scale)
+
+        pad_pen = QPen(QColor("#ffffff"), 1.8)
+        pad_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pad_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pad_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        pad = QPainterPath()
+        pad.moveTo(6.5, 4.8)
+        pad.lineTo(17.5, 4.8)
+        pad.cubicTo(20.2, 4.8, 22.0, 6.8, 22.3, 10.0)
+        pad.lineTo(22.7, 14.8)
+        pad.cubicTo(22.9, 17.2, 21.1, 18.8, 19.2, 17.6)
+        pad.lineTo(16.7, 15.9)
+        pad.cubicTo(16.1, 15.5, 15.4, 15.3, 14.7, 15.3)
+        pad.lineTo(9.3, 15.3)
+        pad.cubicTo(8.6, 15.3, 7.9, 15.5, 7.3, 15.9)
+        pad.lineTo(4.8, 17.6)
+        pad.cubicTo(2.9, 18.8, 1.1, 17.2, 1.3, 14.8)
+        pad.lineTo(1.7, 10.0)
+        pad.cubicTo(2.0, 6.8, 3.8, 4.8, 6.5, 4.8)
+        pad.closeSubpath()
+        painter.drawPath(pad)
+
+        bt_pen = QPen(QColor("#ffffff"), 1.5)
+        bt_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        bt_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(bt_pen)
+
+        bt = QPainterPath()
+        bt.moveTo(9.7, 8.5)
+        bt.lineTo(14.3, 11.7)
+        bt.lineTo(12.0, 13.3)
+        bt.lineTo(12.0, 6.9)
+        bt.lineTo(14.3, 8.5)
+        bt.lineTo(9.7, 11.7)
+        painter.drawPath(bt)
+
+        if mode in ("saved", "open"):
+            dot_color = ACCENT if mode == "open" else GREEN
+            painter.setPen(QPen(QColor(BG), 1.2))
+            painter.setBrush(QColor(dot_color))
+            painter.drawEllipse(QPointF(19.6, 19.6), 3.0, 3.0)
+
+        painter.end()
+        return QIcon(pix)
+
+    icons = {
+        "idle": build_icon("idle"),
+        "saved": build_icon("saved"),
+        "open": build_icon("open"),
+    }
+    app.setWindowIcon(icons["idle"])
+
+    app.setStyleSheet(
+        f"QWidget {{ background-color: {BG}; color: {TEXT}; font-size: 13px; }}"
+        f"QFrame#card {{ background-color: {SURFACE}; border: 1px solid {BORDER}; border-radius: 8px; }}"
+        f"QLineEdit {{ background-color: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 5px; padding: 6px 8px; }}"
+        f"QLineEdit:focus {{ border-color: {ACCENT}; }}"
+        f"QCheckBox {{ spacing: 8px; background: transparent; }}"
+        f"QScrollArea {{ background: transparent; border: none; }}"
+        f"QScrollBar:vertical {{ background: {SURFACE}; width: 8px; margin: 2px; border-radius: 4px; }}"
+        f"QScrollBar::handle:vertical {{ background: {BORDER}; border-radius: 4px; min-height: 24px; }}"
+        f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
+        f"QMenu {{ background-color: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px; }}"
+        f"QMenu::item {{ padding: 6px 20px; border-radius: 4px; }}"
+        f"QMenu::item:selected {{ background-color: {ROW_HOVER}; }}"
+        f"QMenu::item:disabled {{ color: {MUTED}; }}"
+        f"QMenu::separator {{ height: 1px; background: {BORDER}; margin: 4px 8px; }}"
+    )
+
+    class Signals(QObject):
+        status_ready = pyqtSignal(dict)
+        action_done = pyqtSignal(object)
+
+    class EditDialog(QDialog):
         def __init__(self, parent, mac, alias, remove_on_dc, favorite, is_existing, on_done):
             super().__init__(parent)
             self.mac = mac
             self.on_done = on_done
-            self.title("Edit Controller" if is_existing else "Add Controller")
-            self.configure(bg=BG)
-            self.resizable(False, False)
-            self.transient(parent)
-            self.grab_set()
+            self.setWindowTitle("Edit Controller" if is_existing else "Add Controller")
+            self.setModal(True)
+            self.setFixedWidth(360)
 
-            pad = {"padx": 16}
-            tk.Label(
-                self,
-                text="Edit Controller" if is_existing else "Add Controller",
-                bg=BG,
-                fg=TEXT,
-                font=("Sans", 12, "bold"),
-            ).pack(anchor="w", pady=(14, 2), **pad)
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(16, 16, 16, 16)
+            layout.setSpacing(10)
 
-            tk.Label(
-                self,
-                text=f"MAC: {mac}",
-                bg=BG,
-                fg=MUTED,
-                font=("Monospace", 9),
-            ).pack(anchor="w", pady=(0, 10), **pad)
+            title = QLabel("Edit Controller" if is_existing else "Add Controller")
+            title.setStyleSheet("font-size: 15px; font-weight: 700;")
+            layout.addWidget(title)
 
-            tk.Label(self, text="Display Alias", bg=BG, fg=TEXT, font=("Sans", 10)).pack(
-                anchor="w", **pad
-            )
-            self.alias_var = tk.StringVar(value=alias)
-            entry = tk.Entry(
-                self,
-                textvariable=self.alias_var,
-                bg=SURFACE,
-                fg=TEXT,
-                insertbackground=TEXT,
-                relief="flat",
-                highlightthickness=1,
-                highlightbackground=BORDER,
-                highlightcolor=ACCENT,
-                width=34,
-                font=("Sans", 10),
-            )
-            entry.pack(fill="x", pady=(4, 12), ipady=5, **pad)
-            entry.focus_set()
-            entry.select_range(0, "end")
+            mac_lbl = QLabel(f"MAC: {mac}")
+            mac_lbl.setStyleSheet(f"color: {MUTED}; font-family: monospace; font-size: 11px;")
+            layout.addWidget(mac_lbl)
 
-            self.fav_var = tk.BooleanVar(value=favorite)
-            tk.Checkbutton(
-                self,
-                text="Favorite (pin to top)",
-                variable=self.fav_var,
-                bg=BG,
-                fg=TEXT,
-                activebackground=BG,
-                activeforeground=TEXT,
-                selectcolor=SURFACE,
-                font=("Sans", 10),
-            ).pack(anchor="w", pady=(0, 6), **pad)
+            alias_lbl = QLabel("Display Alias")
+            layout.addWidget(alias_lbl)
 
-            self.rm_var = tk.BooleanVar(value=remove_on_dc)
-            tk.Checkbutton(
-                self,
-                text="Forget on disconnect (NS-Input / Switch mode)",
-                variable=self.rm_var,
-                bg=BG,
-                fg=TEXT,
-                activebackground=BG,
-                activeforeground=TEXT,
-                selectcolor=SURFACE,
-                font=("Sans", 10),
-            ).pack(anchor="w", pady=(0, 2), **pad)
+            self.alias_edit = QLineEdit(alias)
+            self.alias_edit.selectAll()
+            layout.addWidget(self.alias_edit)
 
-            tk.Label(
-                self,
-                text="Disable for X-Input, D-Input, DualSense, or Xbox controllers.",
-                bg=BG,
-                fg=MUTED,
-                font=("Sans", 8),
-            ).pack(anchor="w", pady=(0, 14), **pad)
+            self.fav_cb = QCheckBox("Favorite (pin to top)")
+            self.fav_cb.setChecked(favorite)
+            layout.addWidget(self.fav_cb)
 
-            btn_row = tk.Frame(self, bg=BG)
-            btn_row.pack(fill="x", pady=(0, 14), **pad)
+            self.rm_cb = QCheckBox("Forget on disconnect (NS-Input / Switch)")
+            self.rm_cb.setChecked(remove_on_dc)
+            layout.addWidget(self.rm_cb)
+
+            hint = QLabel("Disable for X-Input, D-Input, DualSense, or Xbox controllers.")
+            hint.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
 
             if is_existing:
-                tk.Button(
-                    btn_row,
-                    text="Remove",
-                    command=self.handle_delete,
-                    bg=SURFACE,
-                    fg=DANGER,
-                    activebackground=ROW_HOVER,
-                    activeforeground=DANGER,
-                    relief="flat",
-                    padx=10,
-                    pady=5,
-                    cursor="hand2",
-                ).pack(side="left")
+                rm_btn = QPushButton("Remove")
+                rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                rm_btn.setStyleSheet(
+                    f"QPushButton {{ background: {SURFACE}; color: {DANGER}; border: 1px solid {BORDER}; border-radius: 5px; padding: 6px 12px; }}"
+                    f"QPushButton:hover {{ background: {ROW_HOVER}; }}"
+                )
+                rm_btn.clicked.connect(self.handle_delete)
+                btn_row.addWidget(rm_btn)
 
-            tk.Button(
-                btn_row,
-                text="Save",
-                command=self.handle_save,
-                bg=ACCENT,
-                fg="#111418",
-                activebackground="#82cdf8",
-                activeforeground="#111418",
-                relief="flat",
-                font=("Sans", 10, "bold"),
-                padx=14,
-                pady=5,
-                cursor="hand2",
-            ).pack(side="right")
+            btn_row.addStretch(1)
 
-            tk.Button(
-                btn_row,
-                text="Cancel",
-                command=self.destroy,
-                bg=SURFACE,
-                fg=TEXT,
-                activebackground=ROW_HOVER,
-                activeforeground=TEXT,
-                relief="flat",
-                padx=12,
-                pady=5,
-                cursor="hand2",
-            ).pack(side="right", padx=(0, 8))
+            cancel_btn = QPushButton("Cancel")
+            cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cancel_btn.setStyleSheet(
+                f"QPushButton {{ background: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 5px; padding: 6px 14px; }}"
+                f"QPushButton:hover {{ background: {ROW_HOVER}; }}"
+            )
+            cancel_btn.clicked.connect(self.reject)
+            btn_row.addWidget(cancel_btn)
 
-            self.bind("<Return>", lambda _e: self.handle_save())
-            self.bind("<Escape>", lambda _e: self.destroy())
+            save_btn = QPushButton("Save")
+            save_btn.setDefault(True)
+            save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            save_btn.setStyleSheet(
+                f"QPushButton {{ background: {ACCENT}; color: #111418; font-weight: 700; border: none; border-radius: 5px; padding: 6px 16px; }}"
+                f"QPushButton:hover {{ background: #82cdf8; }}"
+            )
+            save_btn.clicked.connect(self.handle_save)
+            btn_row.addWidget(save_btn)
 
-            self.update_idletasks()
-            x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-            y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-            self.geometry(f"+{max(0, x)}+{max(0, y)}")
+            layout.addSpacing(4)
+            layout.addLayout(btn_row)
 
         def handle_save(self):
-            alias = self.alias_var.get()
-            rm = self.rm_var.get()
-            fav = self.fav_var.get()
-            self.destroy()
-            self.on_done("save", self.mac, alias, rm, fav)
+            self.on_done(
+                "save",
+                self.mac,
+                self.alias_edit.text(),
+                self.rm_cb.isChecked(),
+                self.fav_cb.isChecked(),
+            )
+            self.accept()
 
         def handle_delete(self):
-            self.destroy()
             self.on_done("delete", self.mac)
+            self.accept()
 
-    class GuardApp:
-        def __init__(self, root):
-            self.root = root
-            self.root.title("Controller Pairing Utility")
-            self.root.configure(bg=BG)
-            self.root.geometry("390x480")
-            self.root.minsize(340, 380)
+    class ControllerRow(QFrame):
+        def __init__(self, label, status, status_color, dimmed, star_text, star_color, on_star, on_click):
+            super().__init__()
+            self.on_click = on_click
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setStyleSheet(
+                f"QFrame {{ background: transparent; border-radius: 5px; }}"
+                f"QFrame:hover {{ background: {ROW_HOVER}; }}"
+            )
+
+            row = QHBoxLayout(self)
+            row.setContentsMargins(6, 5, 10, 5)
+            row.setSpacing(6)
+
+            star_btn = QPushButton(star_text)
+            star_btn.setFixedWidth(24)
+            star_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            star_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {star_color}; font-size: 14px; font-weight: 700; padding: 0px; }}"
+            )
+            star_btn.clicked.connect(on_star if on_star else on_click)
+            row.addWidget(star_btn)
+
+            name_lbl = QLabel(label)
+            name_lbl.setStyleSheet(
+                f"background: transparent; color: {MUTED if dimmed else TEXT}; font-size: 13px;"
+            )
+            row.addWidget(name_lbl, 1)
+
+            status_lbl = QLabel(status)
+            status_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            status_lbl.setStyleSheet(
+                f"background: transparent; color: {status_color}; font-size: 12px;"
+            )
+            row.addWidget(status_lbl)
+
+        def mousePressEvent(self, event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.on_click()
+            super().mousePressEvent(event)
+
+    class MainWindow(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Controller Pairing Utility")
+            self.setWindowIcon(icons["idle"])
+            self.resize(390, 480)
+            self.setMinimumSize(340, 380)
 
             self.active = False
             self.open_seconds = 0
             self.busy = False
+            self.polling = False
+            self.force_quit = False
             self.last_list_sig = None
+            self.current_icon_mode = "idle"
+
+            self.signals = Signals()
+            self.signals.status_ready.connect(self.apply_status)
+            self.signals.action_done.connect(self.finish_action)
 
             self.build_ui()
-            self.poll_loop()
+            self.build_tray()
+
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self.poll_once)
+            self.timer.start(2000)
+            self.poll_once()
 
         def build_ui(self):
-            header = tk.Frame(self.root, bg=BG)
-            header.pack(fill="x", padx=16, pady=(14, 10))
-            tk.Label(
-                header,
-                text="Controller Pairing Utility",
-                bg=BG,
-                fg=TEXT,
-                font=("Sans", 13, "bold"),
-            ).pack(side="left")
+            root = QVBoxLayout(self)
+            root.setContentsMargins(16, 14, 16, 14)
+            root.setSpacing(12)
 
-            self.badge = tk.Label(
-                header,
-                text="Idle",
-                bg=SURFACE,
-                fg=MUTED,
-                font=("Sans", 9, "bold"),
-                padx=8,
-                pady=2,
+            header = QHBoxLayout()
+            title = QLabel("Controller Pairing Utility")
+            title.setStyleSheet("font-size: 15px; font-weight: 700;")
+            header.addWidget(title)
+            header.addStretch(1)
+
+            self.badge = QLabel("Idle")
+            self.badge.setStyleSheet(
+                f"background: {SURFACE}; color: {MUTED}; border: 1px solid {BORDER}; border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
             )
-            self.badge.pack(side="right")
+            header.addWidget(self.badge)
+            root.addLayout(header)
 
-            controls = tk.Frame(
-                self.root,
-                bg=SURFACE,
-                highlightthickness=1,
-                highlightbackground=BORDER,
-            )
-            controls.pack(fill="x", padx=16, pady=(0, 12))
+            card = QFrame()
+            card.setObjectName("card")
+            card_lay = QVBoxLayout(card)
+            card_lay.setContentsMargins(12, 10, 12, 12)
+            card_lay.setSpacing(10)
 
-            top_row = tk.Frame(controls, bg=SURFACE)
-            top_row.pack(fill="x", padx=12, pady=(10, 6))
-            text_col = tk.Frame(top_row, bg=SURFACE)
-            text_col.pack(side="left", fill="x", expand=True)
+            top_row = QHBoxLayout()
+            mode_col = QVBoxLayout()
+            mode_col.setSpacing(2)
+            mode_title = QLabel("Pairing Mode (Saved)")
+            mode_title.setStyleSheet("background: transparent; font-weight: 700;")
+            self.mode_desc = QLabel("Idle (default Bluetooth behavior)")
+            self.mode_desc.setStyleSheet(f"background: transparent; color: {MUTED}; font-size: 11px;")
+            mode_col.addWidget(mode_title)
+            mode_col.addWidget(self.mode_desc)
+            top_row.addLayout(mode_col, 1)
 
-            tk.Label(
-                text_col,
-                text="Pairing Mode (Saved)",
-                bg=SURFACE,
-                fg=TEXT,
-                font=("Sans", 10, "bold"),
-            ).pack(anchor="w")
-            self.mode_desc = tk.Label(
-                text_col,
-                text="Idle (default Bluetooth behavior)",
-                bg=SURFACE,
-                fg=MUTED,
-                font=("Sans", 8),
-            )
-            self.mode_desc.pack(anchor="w")
+            self.toggle_btn = QPushButton("OFF")
+            self.toggle_btn.setFixedWidth(56)
+            self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.toggle_btn.clicked.connect(self.on_toggle)
+            top_row.addWidget(self.toggle_btn)
+            card_lay.addLayout(top_row)
 
-            self.toggle_btn = tk.Button(
-                top_row,
-                text="OFF",
-                width=5,
-                command=self.on_toggle,
-                bg=ROW_HOVER,
-                fg=MUTED,
-                activebackground=BORDER,
-                activeforeground=TEXT,
-                relief="flat",
-                font=("Sans", 9, "bold"),
-                pady=4,
-                cursor="hand2",
-            )
-            self.toggle_btn.pack(side="right")
+            self.open_btn = QPushButton("Pair Any Gamepad (60s)")
+            self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.open_btn.clicked.connect(self.on_open_pairing)
+            card_lay.addWidget(self.open_btn)
+            root.addWidget(card)
 
-            self.open_btn = tk.Button(
-                controls,
-                text="Pair Any Gamepad (60s)",
-                command=self.on_open_pairing,
-                bg=ROW_HOVER,
-                fg=TEXT,
-                activebackground=BORDER,
-                activeforeground=TEXT,
-                relief="flat",
-                font=("Sans", 10),
-                pady=6,
-                cursor="hand2",
-            )
-            self.open_btn.pack(fill="x", padx=12, pady=(4, 12))
+            list_hdr = QHBoxLayout()
+            sec_lbl = QLabel("CONTROLLERS")
+            sec_lbl.setStyleSheet(f"color: {MUTED}; font-size: 11px; font-weight: 700;")
+            hint_lbl = QLabel("Click to edit  •  ★ to pin")
+            hint_lbl.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            list_hdr.addWidget(sec_lbl)
+            list_hdr.addStretch(1)
+            list_hdr.addWidget(hint_lbl)
+            root.addLayout(list_hdr)
 
-            list_hdr = tk.Frame(self.root, bg=BG)
-            list_hdr.pack(fill="x", padx=16, pady=(0, 6))
-            tk.Label(
-                list_hdr,
-                text="CONTROLLERS",
-                bg=BG,
-                fg=MUTED,
-                font=("Sans", 9, "bold"),
-            ).pack(side="left")
-            tk.Label(
-                list_hdr,
-                text="Click to edit  •  ★ to pin",
-                bg=BG,
-                fg=MUTED,
-                font=("Sans", 8),
-            ).pack(side="right")
+            list_card = QFrame()
+            list_card.setObjectName("card")
+            list_card_lay = QVBoxLayout(list_card)
+            list_card_lay.setContentsMargins(4, 4, 4, 4)
 
-            list_box = tk.Frame(
-                self.root,
-                bg=SURFACE,
-                highlightthickness=1,
-                highlightbackground=BORDER,
-            )
-            list_box.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            self.list_container = QWidget()
+            self.list_container.setStyleSheet(f"background-color: {SURFACE};")
+            self.list_layout = QVBoxLayout(self.list_container)
+            self.list_layout.setContentsMargins(2, 2, 2, 2)
+            self.list_layout.setSpacing(2)
+            self.list_layout.addStretch(1)
+            scroll.setWidget(self.list_container)
+            list_card_lay.addWidget(scroll)
+            root.addWidget(list_card, 1)
 
-            self.canvas = tk.Canvas(
-                list_box,
-                bg=SURFACE,
-                highlightthickness=0,
-                bd=0,
-            )
-            scrollbar = tk.Scrollbar(
-                list_box,
-                orient="vertical",
-                command=self.canvas.yview,
-                bg=SURFACE,
-                troughcolor=BG,
-                activebackground=BORDER,
-                relief="flat",
-                width=10,
-            )
-            self.list_inner = tk.Frame(self.canvas, bg=SURFACE)
-            self.list_window = self.canvas.create_window(
-                (0, 0), window=self.list_inner, anchor="nw"
-            )
-            self.canvas.configure(yscrollcommand=scrollbar.set)
+            self.style_controls()
 
-            self.canvas.pack(side="left", fill="both", expand=True, padx=4, pady=4)
-            scrollbar.pack(side="right", fill="y")
+        def build_tray(self):
+            self.tray = QSystemTrayIcon(icons["idle"], self)
+            self.tray.setToolTip("Controller Pairing Utility — Idle")
 
-            self.list_inner.bind(
-                "<Configure>",
-                lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
-            )
-            self.canvas.bind(
-                "<Configure>",
-                lambda e: self.canvas.itemconfigure(self.list_window, width=e.width),
-            )
-            list_box.bind("<Enter>", self.bind_scroll)
-            list_box.bind("<Leave>", self.unbind_scroll)
+            menu = QMenu()
+            self.tray_status_act = QAction("Status: Idle", menu)
+            self.tray_status_act.setEnabled(False)
+            menu.addAction(self.tray_status_act)
+            menu.addSeparator()
 
-        def bind_scroll(self, _event=None):
-            self.root.bind_all("<Button-4>", lambda _e: self.canvas.yview_scroll(-1, "units"))
-            self.root.bind_all("<Button-5>", lambda _e: self.canvas.yview_scroll(1, "units"))
-            self.root.bind_all(
-                "<MouseWheel>",
-                lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
-            )
+            self.tray_toggle_act = QAction("Pairing Mode (Saved)", menu)
+            self.tray_toggle_act.setCheckable(True)
+            self.tray_toggle_act.triggered.connect(self.on_tray_toggle)
+            menu.addAction(self.tray_toggle_act)
 
-        def unbind_scroll(self, _event=None):
-            self.root.unbind_all("<Button-4>")
-            self.root.unbind_all("<Button-5>")
-            self.root.unbind_all("<MouseWheel>")
+            self.tray_open_act = QAction("Pair Any Gamepad (60s)", menu)
+            self.tray_open_act.triggered.connect(self.on_open_pairing)
+            menu.addAction(self.tray_open_act)
+
+            menu.addSeparator()
+            show_act = QAction("Show / Hide Window", menu)
+            show_act.triggered.connect(self.toggle_window)
+            menu.addAction(show_act)
+
+            quit_act = QAction("Quit", menu)
+            quit_act.triggered.connect(self.quit_app)
+            menu.addAction(quit_act)
+
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self.on_tray_activated)
+            self.tray.show()
+
+        def on_tray_activated(self, reason):
+            if reason in (
+                QSystemTrayIcon.ActivationReason.Trigger,
+                QSystemTrayIcon.ActivationReason.DoubleClick,
+            ):
+                self.toggle_window()
+
+        def toggle_window(self):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self.show_and_focus()
+
+        def show_and_focus(self):
+            self.show()
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.raise_()
+            self.activateWindow()
+
+        def closeEvent(self, event):
+            if self.force_quit or not self.tray.isVisible():
+                event.accept()
+            else:
+                event.ignore()
+                self.hide()
+
+        def quit_app(self):
+            self.force_quit = True
+            self.tray.hide()
+            app.quit()
+
+        def style_controls(self):
+            if self.active:
+                self.badge.setText("Scanning")
+                self.badge.setStyleSheet(
+                    f"background: {SURFACE}; color: {GREEN}; border: 1px solid {BORDER}; border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+                )
+                self.mode_desc.setText("Scanning — turn off once connected")
+                self.toggle_btn.setText("ON")
+                self.toggle_btn.setStyleSheet(
+                    f"QPushButton {{ background: {GREEN}; color: #111418; font-weight: 700; border: none; border-radius: 5px; padding: 6px; }}"
+                )
+            else:
+                self.badge.setText("Idle")
+                self.badge.setStyleSheet(
+                    f"background: {SURFACE}; color: {MUTED}; border: 1px solid {BORDER}; border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+                )
+                self.mode_desc.setText("Idle (default Bluetooth behavior)")
+                self.toggle_btn.setText("OFF")
+                self.toggle_btn.setStyleSheet(
+                    f"QPushButton {{ background: {ROW_HOVER}; color: {MUTED}; font-weight: 700; border: 1px solid {BORDER}; border-radius: 5px; padding: 6px; }}"
+                    f"QPushButton:hover {{ color: {TEXT}; }}"
+                )
+
+            if self.open_seconds > 0:
+                self.open_btn.setText(f"Cancel Open Pairing ({self.open_seconds}s)")
+                self.open_btn.setStyleSheet(
+                    f"QPushButton {{ background: {ACCENT}; color: #111418; font-weight: 700; border: none; border-radius: 5px; padding: 7px; }}"
+                )
+            else:
+                self.open_btn.setText("Pair Any Gamepad (60s)")
+                self.open_btn.setStyleSheet(
+                    f"QPushButton {{ background: {ROW_HOVER}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 5px; padding: 7px; }}"
+                    f"QPushButton:hover {{ background: {BORDER}; }}"
+                )
 
         def set_busy(self, state):
             self.busy = state
-            btn_state = "disabled" if state else "normal"
-            self.toggle_btn.configure(state=btn_state)
-            self.open_btn.configure(state=btn_state)
+            self.toggle_btn.setEnabled(not state)
+            self.open_btn.setEnabled(not state)
+            self.tray_toggle_act.setEnabled(not state)
+            self.tray_open_act.setEnabled(not state)
 
         def run_action(self, fn):
             if self.busy:
@@ -637,22 +768,26 @@ def launch_gui():
             self.set_busy(True)
 
             def worker():
+                data = None
                 try:
                     fn()
                     data = get_status()
                 finally:
-                    self.root.after(0, lambda: self.finish_action(data if "data" in locals() else None))
+                    self.signals.action_done.emit(data)
 
             threading.Thread(target=worker, daemon=True).start()
 
         def finish_action(self, data):
             self.set_busy(False)
-            if data is not None:
+            if isinstance(data, dict):
                 self.apply_status(data)
 
         def on_toggle(self):
             target = not self.active
             self.run_action(lambda: set_enabled(target))
+
+        def on_tray_toggle(self, checked):
+            self.run_action(lambda: set_enabled(checked))
 
         def on_open_pairing(self):
             secs = 0 if self.open_seconds > 0 else 60
@@ -668,8 +803,8 @@ def launch_gui():
                 self.run_action(lambda: delete_controller(*args))
 
         def open_edit(self, mac, alias, remove_on_dc, favorite, is_existing):
-            EditDialog(
-                self.root,
+            dlg = EditDialog(
+                self,
                 mac,
                 alias,
                 remove_on_dc,
@@ -677,67 +812,77 @@ def launch_gui():
                 is_existing,
                 self.on_modal_done,
             )
+            dlg.exec()
 
-        def poll_loop(self):
+        def poll_once(self):
+            if self.polling:
+                return
+            self.polling = True
+
             def worker():
                 try:
                     data = get_status()
+                    self.signals.status_ready.emit(data)
                 except Exception:
-                    data = None
-                if data is not None:
-                    self.root.after(0, lambda: self.apply_status(data))
-                self.root.after(2000, self.poll_loop)
+                    pass
+                finally:
+                    self.polling = False
 
             threading.Thread(target=worker, daemon=True).start()
 
         def apply_status(self, data):
             self.active = data["active"]
             self.open_seconds = data["open_seconds"]
+            self.style_controls()
 
-            if self.active:
-                self.badge.configure(text="Scanning", fg=GREEN)
-                self.mode_desc.configure(text="Scanning — turn off once connected")
-                self.toggle_btn.configure(text="ON", bg=GREEN, fg="#111418")
+            connected_cnt = sum(1 for c in data["saved"] if c["connected"]) + len(data["unsaved"])
+            if self.open_seconds > 0:
+                icon_mode = "open"
+                status_text = f"Open Pairing ({self.open_seconds}s)"
+            elif self.active:
+                icon_mode = "saved"
+                status_text = "Scanning (Saved)"
             else:
-                self.badge.configure(text="Idle", fg=MUTED)
-                self.mode_desc.configure(text="Idle (default Bluetooth behavior)")
-                self.toggle_btn.configure(text="OFF", bg=ROW_HOVER, fg=MUTED)
+                icon_mode = "idle"
+                status_text = "Idle"
+
+            if icon_mode != self.current_icon_mode:
+                self.current_icon_mode = icon_mode
+                self.tray.setIcon(icons[icon_mode])
+
+            self.tray.setToolTip(f"Controller Pairing Utility — {status_text} ({connected_cnt} connected)")
+            self.tray_status_act.setText(f"Status: {status_text}")
+
+            self.tray_toggle_act.blockSignals(True)
+            self.tray_toggle_act.setChecked(self.active)
+            self.tray_toggle_act.blockSignals(False)
 
             if self.open_seconds > 0:
-                self.open_btn.configure(
-                    text=f"Cancel Open Pairing ({self.open_seconds}s)",
-                    bg=ACCENT,
-                    fg="#111418",
-                )
+                self.tray_open_act.setText(f"Cancel Open Pairing ({self.open_seconds}s)")
             else:
-                self.open_btn.configure(
-                    text="Pair Any Gamepad (60s)",
-                    bg=ROW_HOVER,
-                    fg=TEXT,
-                )
+                self.tray_open_act.setText("Pair Any Gamepad (60s)")
 
             sig = json.dumps([data["unsaved"], data["saved"]], sort_keys=True)
             if sig == self.last_list_sig:
                 return
             self.last_list_sig = sig
 
-            for child in self.list_inner.winfo_children():
-                child.destroy()
+            while self.list_layout.count():
+                item = self.list_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
 
             if not data["unsaved"] and not data["saved"]:
-                tk.Label(
-                    self.list_inner,
-                    text="No controllers yet.\nUse Pair Any Gamepad above to add one.",
-                    bg=SURFACE,
-                    fg=MUTED,
-                    justify="center",
-                    font=("Sans", 9),
-                    pady=24,
-                ).pack(fill="x")
+                empty = QLabel("No controllers yet.\nUse Pair Any Gamepad above to add one.")
+                empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty.setStyleSheet(f"background: transparent; color: {MUTED}; padding: 24px;")
+                self.list_layout.addWidget(empty)
+                self.list_layout.addStretch(1)
                 return
 
             for u in data["unsaved"]:
-                self.add_row(
+                row = ControllerRow(
                     label=u["name"],
                     status="Save",
                     status_color=ACCENT,
@@ -749,9 +894,10 @@ def launch_gui():
                         item["mac"], item["name"], item["suggested_remove"], False, False
                     ),
                 )
+                self.list_layout.addWidget(row)
 
             for c in data["saved"]:
-                self.add_row(
+                row = ControllerRow(
                     label=c["alias"],
                     status="Connected" if c["connected"] else "Offline",
                     status_color=GREEN if c["connected"] else MUTED,
@@ -767,69 +913,43 @@ def launch_gui():
                         True,
                     ),
                 )
+                self.list_layout.addWidget(row)
 
-        def add_row(self, label, status, status_color, dimmed, star_text, star_color, on_star, on_click):
-            row = tk.Frame(self.list_inner, bg=SURFACE, cursor="hand2")
-            row.pack(fill="x", padx=4, pady=1)
+            self.list_layout.addStretch(1)
 
-            star = tk.Label(
-                row,
-                text=star_text,
-                bg=SURFACE,
-                fg=star_color,
-                font=("Sans", 11, "bold"),
-                width=2,
-                cursor="hand2",
-            )
-            star.pack(side="left", padx=(4, 2), pady=5)
+    window = MainWindow()
 
-            name_lbl = tk.Label(
-                row,
-                text=label,
-                bg=SURFACE,
-                fg=MUTED if dimmed else TEXT,
-                font=("Sans", 10),
-                anchor="w",
-            )
-            name_lbl.pack(side="left", fill="x", expand=True, padx=(2, 8), pady=5)
+    QLocalServer.removeServer(SOCKET_NAME)
+    server = QLocalServer()
+    server.listen(SOCKET_NAME)
 
-            status_lbl = tk.Label(
-                row,
-                text=status,
-                bg=SURFACE,
-                fg=status_color,
-                font=("Sans", 9),
-                anchor="e",
-            )
-            status_lbl.pack(side="right", padx=(0, 8), pady=5)
+    def on_new_connection():
+        conn = server.nextPendingConnection()
+        if conn is None:
+            return
+        conn.waitForReadyRead(200)
+        msg = bytes(conn.readAll()).decode(errors="ignore").strip()
+        conn.disconnectFromServer()
+        if msg != "tray":
+            window.show_and_focus()
 
-            widgets = (row, star, name_lbl, status_lbl)
+    server.newConnection.connect(on_new_connection)
 
-            def set_bg(color):
-                for w in widgets:
-                    w.configure(bg=color)
+    if not start_hidden:
+        window.show()
 
-            for w in widgets:
-                w.bind("<Enter>", lambda _e: set_bg(ROW_HOVER))
-                w.bind("<Leave>", lambda _e: set_bg(SURFACE))
-
-            if on_star:
-                star.bind("<Button-1>", lambda _e: on_star())
-            else:
-                star.bind("<Button-1>", lambda _e: on_click())
-
-            for w in (row, name_lbl, status_lbl):
-                w.bind("<Button-1>", lambda _e: on_click())
-
-    root = tk.Tk()
-    GuardApp(root)
-    root.mainloop()
+    sys.exit(app.exec())
 
 
 def main():
     parser = argparse.ArgumentParser(
         prog="controller-pairing-utility",
-        description="Controller Pairing Utility desktop GUI and CLI",
+        description="Controller Pairing Utility desktop tray/GUI and CLI",
+    )
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Start minimized directly to the system tray",
     )
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("on", help="Start saved-controller pairing mode")
@@ -864,7 +984,7 @@ def main():
             alias = c["alias"]
             print(f"  {star} {alias} - {conn}")
     else:
-        launch_gui()
+        launch_gui(start_hidden=args.tray)
 
 
 if __name__ == "__main__":
