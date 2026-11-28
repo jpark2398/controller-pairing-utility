@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GITHUB_REPO="jpark2398/controller-pairing-utility"
 INSTALL_DECKY=1
 INSTALL_DESKTOP=1
 INSTALL_AUTOSTART=1
 SKIP_DEPS=0
+FORCE_RELEASE=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -13,8 +14,9 @@ for arg in "$@"; do
     --no-desktop) INSTALL_DESKTOP=0 ;;
     --no-autostart) INSTALL_AUTOSTART=0 ;;
     --skip-deps) SKIP_DEPS=1 ;;
+    --from-release) FORCE_RELEASE=1 ;;
     -h|--help)
-      echo "Usage: ./install.sh [--no-decky] [--no-desktop] [--no-autostart] [--skip-deps]"
+      echo "Usage: ./install.sh [--no-decky] [--no-desktop] [--no-autostart] [--skip-deps] [--from-release]"
       exit 0
       ;;
     *)
@@ -25,8 +27,49 @@ for arg in "$@"; do
 done
 
 if [[ "$(id -u)" -eq 0 ]]; then
-  echo "Run ./install.sh as your regular user (not with sudo). It will invoke sudo only where needed." >&2
+  echo "Run install.sh as your regular user (not with sudo). It will invoke sudo only where needed." >&2
   exit 1
+fi
+
+TMP_DIR=""
+cleanup() {
+  [[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+LOCAL_DIR=""
+if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
+  LOCAL_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+fi
+
+if [[ "$FORCE_RELEASE" -eq 0 && -n "$LOCAL_DIR" && -f "$LOCAL_DIR/daemon/controller-pairing-utility-daemon.py" ]]; then
+  REPO_DIR="$LOCAL_DIR"
+else
+  if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+    echo "Error: curl and tar are required to download the latest release." >&2
+    exit 1
+  fi
+  echo "Fetching latest release for $GITHUB_REPO..."
+  LATEST_URL="$(curl -fsSL -o /dev/null -w "%{url_effective}" "https://github.com/$GITHUB_REPO/releases/latest")"
+  if [[ "$LATEST_URL" != */releases/tag/* ]]; then
+    echo "Error: No published GitHub releases found for $GITHUB_REPO." >&2
+    exit 1
+  fi
+  TAG="${LATEST_URL##*/}"
+  TARBALL_URL="https://github.com/$GITHUB_REPO/releases/download/${TAG}/controller-pairing-utility-${TAG}.tar.gz"
+  TMP_DIR="$(mktemp -d)"
+  echo "Downloading $TAG..."
+  curl -fL "$TARBALL_URL" -o "$TMP_DIR/release.tar.gz"
+  tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
+  REPO_DIR="$TMP_DIR/controller-pairing-utility-${TAG}"
+  if [[ ! -d "$REPO_DIR" ]]; then
+    REPO_DIR="$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  fi
+  if [[ -z "$REPO_DIR" || ! -f "$REPO_DIR/daemon/controller-pairing-utility-daemon.py" ]]; then
+    echo "Error: Extracted release archive is missing expected files." >&2
+    exit 1
+  fi
 fi
 
 if [[ "$INSTALL_DECKY" -eq 1 && ! -d "$HOME/homebrew/plugins" ]]; then
@@ -88,10 +131,8 @@ fi
 
 # 2. Daemon and systemd unit
 echo "Installing pairing daemon and systemd service..."
-sudo install -Dm755 "$REPO_DIR/daemon/controller-pairing-utility-daemon.py" \
-  /usr/local/bin/controller-pairing-utility-daemon.py
-sudo install -Dm644 "$REPO_DIR/daemon/controller-pairing-utility.service" \
-  /etc/systemd/system/controller-pairing-utility.service
+sudo install -Dm755 "$REPO_DIR/daemon/controller-pairing-utility-daemon.py" /usr/local/bin/controller-pairing-utility-daemon.py
+sudo install -Dm644 "$REPO_DIR/daemon/controller-pairing-utility.service" /etc/systemd/system/controller-pairing-utility.service
 sudo systemctl daemon-reload
 sudo systemctl enable controller-pairing-utility.service
 sudo systemctl restart controller-pairing-utility.service
@@ -115,20 +156,14 @@ fi
 # 4. Desktop tray GUI, CLI, icon, launcher, and autostart
 if [[ "$INSTALL_DESKTOP" -eq 1 ]]; then
   echo "Installing desktop tray utility and launcher..."
-  sudo install -Dm755 "$REPO_DIR/desktop/controller-pairing-utility-gui.py" \
-    /usr/local/bin/controller-pairing-utility
-  sudo install -Dm644 "$REPO_DIR/desktop/controller-pairing-utility.svg" \
-    /usr/share/icons/hicolor/scalable/apps/controller-pairing-utility.svg
-  install -Dm644 "$REPO_DIR/desktop/controller-pairing-utility.svg" \
-    "$HOME/.local/share/icons/hicolor/scalable/apps/controller-pairing-utility.svg"
-  install -Dm644 "$REPO_DIR/desktop/controller-pairing-utility.desktop" \
-    "$HOME/.local/share/applications/controller-pairing-utility.desktop"
+  sudo install -Dm755 "$REPO_DIR/desktop/controller-pairing-utility-gui.py" /usr/local/bin/controller-pairing-utility
+  sudo install -Dm644 "$REPO_DIR/desktop/controller-pairing-utility.svg" /usr/share/icons/hicolor/scalable/apps/controller-pairing-utility.svg
+  install -Dm644 "$REPO_DIR/desktop/controller-pairing-utility.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/controller-pairing-utility.svg"
+  install -Dm644 "$REPO_DIR/desktop/controller-pairing-utility.desktop" "$HOME/.local/share/applications/controller-pairing-utility.desktop"
 
   if [[ "$INSTALL_AUTOSTART" -eq 1 ]]; then
     mkdir -p "$HOME/.config/autostart"
-    sed "s|^Exec=.*|Exec=/usr/local/bin/controller-pairing-utility --tray|" \
-      "$REPO_DIR/desktop/controller-pairing-utility.desktop" \
-      > "$HOME/.config/autostart/controller-pairing-utility.desktop"
+    sed "s|^Exec=.*|Exec=/usr/local/bin/controller-pairing-utility --tray|" "$REPO_DIR/desktop/controller-pairing-utility.desktop" > "$HOME/.config/autostart/controller-pairing-utility.desktop"
   fi
 
   sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true

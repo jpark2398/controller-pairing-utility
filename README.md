@@ -8,26 +8,27 @@ Automatic BlueZ Bluetooth gamepad pairing daemon with a Decky Loader Quick Acces
 - Timed 60-second **Pair Any Gamepad** mode with gamepad-only filtering so keyboards, mice, and audio devices are ignored
 - Unified config at `/etc/controller-pairing-utility/controllers.json` synced live between Decky QAM, KDE/desktop tray UI, and CLI
 
-## Quick Install (Prebuilt Release — No Node.js Required)
-Download the latest `controller-pairing-utility-v*.tar.gz` from **Releases**, extract it, and run:
+## Quick Install (Latest Prebuilt Release — No Node.js Required)
 ```bash
-tar -xzf controller-pairing-utility-v*.tar.gz
-cd controller-pairing-utility-v*
-./install.sh
+curl -fsSL [https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/install.sh](https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/install.sh) | bash
 ```
 
-Optional flags: `--no-decky`, `--no-desktop`, `--no-autostart`, `--skip-deps`.
+Pass optional flags with `bash -s --` (available: `--no-decky`, `--no-desktop`, `--no-autostart`, `--skip-deps`, `--from-release`):
+```bash
+curl -fsSL [https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/install.sh](https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/install.sh) | bash -s -- --no-decky
+```
 
 ## Install from Source
 Requires `nodejs` and `pnpm` (installed automatically on Arch/Debian/Fedora if omitted):
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/controller-pairing-utility.git
+git clone [https://github.com/jpark2398/controller-pairing-utility.git](https://github.com/jpark2398/controller-pairing-utility.git)
 cd controller-pairing-utility
 ./install.sh
 ```
 
 ## Uninstall
 ```bash
-./uninstall.sh          # keeps /etc/controller-pairing-utility/controllers.json
-./uninstall.sh --purge  # removes saved controllers as well
+curl -fsSL [https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/uninstall.sh](https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/uninstall.sh) | bash
+# To also delete /etc/controller-pairing-utility/controllers.json:
+curl -fsSL [https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/uninstall.sh](https://raw.githubusercontent.com/jpark2398/controller-pairing-utility/main/uninstall.sh) | bash -s -- --purge
 ```
