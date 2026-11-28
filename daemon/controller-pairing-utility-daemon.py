@@ -5,6 +5,7 @@ import pathlib
 import pty
 import re
 import select
+import signal
 import subprocess
 import sys
 import termios
@@ -18,7 +19,7 @@ HID_BIND_PATH = pathlib.Path("/sys/bus/hid/drivers/nintendo/bind")
 ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[a-zA-Z]")
 PROMPT_RE = re.compile(r"^\[[^\]]+\][>#]\s*")
 DEV_EVENT_RE = re.compile(
-    r"\[(NEW|CHG)\]\s+Device\s+([0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2})\s*(.*)",
+    r"[(NEW|CHG)]\s+Device\s+([0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2})\s*(.*)",
     re.IGNORECASE,
 )
 GAMEPAD_NAME_HINTS = (
@@ -63,6 +64,36 @@ def bt_powered():
     except Exception:
         return False
 
+def detect_running_game(extra_procs=()):
+    proc_root = pathlib.Path("/proc")
+    nul = bytes([0])
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p.decode(errors="ignore") for p in raw.split(nul) if p]
+        if not parts:
+            continue
+        exe_name = os.path.basename(parts[0]).lower()
+        if exe_name == "reaper" and "SteamLaunch" in parts:
+            for arg in parts:
+                if arg.startswith("AppId="):
+                    app_id = arg.split("=", 1)[1]
+                    if app_id and app_id != "0":
+                        return f"Steam AppId {app_id}"
+        if extra_procs and exe_name in extra_procs:
+            return exe_name
+    return None
+
 def bt_info(mac):
     res = subprocess.run(
         ["bluetoothctl", "info", mac],
@@ -106,7 +137,6 @@ def is_gamepad(info):
             val = int(cls, 16)
             major = (val >> 8) & 0x1F
             minor = (val >> 2) & 0x3F
-            # Major 0x05 (Peripheral), Minor 0x01 (Joystick) or 0x02 (Gamepad)
             if major == 0x05 and minor in (0x01, 0x02):
                 return True
         except ValueError:
@@ -131,7 +161,8 @@ def set_alias(mac, alias):
     if res.returncode == 0:
         log(f"Set alias for {mac} -> {alias}")
     else:
-        log(f"Alias update failed for {mac}: {res.stderr.strip()}")
+        err = res.stderr.strip()
+        log(f"Alias update failed for {mac}: {err}")
 
 def rebind_once(attempted_ids):
     current_ids = set()
@@ -170,12 +201,21 @@ class BtGuard:
         self.cooldown = {}
         self.attempted_hid = set()
         self.controllers = {}
+        self.stop_on_game_launch = True
+        self.extra_game_processes = set()
         self.config_mtime = -1.0
         self.was_open = False
+        self.game_was_running = False
+        self.stopping = False
+
+    def handle_signal(self, _signum, _frame):
+        self.stopping = True
 
     def load_config(self, force=False):
         if not CONFIG_PATH.exists():
             self.controllers = {}
+            self.stop_on_game_launch = True
+            self.extra_game_processes = set()
             return
         try:
             mtime = CONFIG_PATH.stat().st_mtime
@@ -194,8 +234,15 @@ class BtGuard:
                         "remove_on_disconnect": bool(entry.get("remove_on_disconnect", True)),
                     }
             self.controllers = parsed
+            self.stop_on_game_launch = bool(data.get("stop_on_game_launch", True))
+            self.extra_game_processes = {
+                str(x).strip().lower()
+                for x in data.get("extra_game_processes", [])
+                if str(x).strip()
+            }
             self.config_mtime = mtime
-            log(f"Loaded {len(self.controllers)} controller(s) from {CONFIG_PATH}")
+            count = len(self.controllers)
+            log(f"Loaded {count} controller(s) from {CONFIG_PATH} (stop_on_game_launch={self.stop_on_game_launch})")
         except Exception as exc:
             log(f"Failed to load {CONFIG_PATH}: {exc}")
 
@@ -266,8 +313,24 @@ class BtGuard:
             self.send("scan off")
             self.scanning = False
 
+    def shutdown(self):
+        self.set_scan(False)
+        OPEN_FILE.unlink(missing_ok=True)
+        try:
+            self.send("quit")
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.terminate()
+        try:
+            os.close(self.master_fd)
+        except OSError:
+            pass
+
     def startup_cleanup(self):
         self.load_config(force=True)
+        deadline = time.monotonic() + 15.0
+        while not bt_powered() and time.monotonic() < deadline and not self.stopping:
+            time.sleep(0.5)
         self.send("agent NoInputNoOutput")
         time.sleep(0.3)
         self.send("default-agent")
@@ -369,18 +432,20 @@ class BtGuard:
         if "Connected: yes" in detail:
             if cfg:
                 self.connected.add(mac)
-                if cfg["alias"]:
-                    set_alias(mac, cfg["alias"])
-                log(f"Controller {mac} ({cfg['alias']}) connected")
+                alias = cfg["alias"]
+                if alias:
+                    set_alias(mac, alias)
+                log(f"Controller {mac} ({alias}) connected")
             return
 
         if "Connected: no" in detail:
             was_conn = mac in self.connected
             self.connected.discard(mac)
             if cfg and cfg["remove_on_disconnect"]:
+                alias = cfg["alias"]
                 self.cooldown[mac] = time.monotonic() + 2
                 if was_conn or bt_info(mac)["exists"]:
-                    log(f"Controller {mac} ({cfg['alias']}) disconnected — removing stale BlueZ entry")
+                    log(f"Controller {mac} ({alias}) disconnected — removing stale BlueZ entry")
                     self.send(f"remove {mac}")
             return
 
@@ -399,14 +464,33 @@ class BtGuard:
                 self.pair_and_connect(mac, info=info)
 
     def run(self):
+        signal.signal(signal.SIGTERM, self.handle_signal)
+        signal.signal(signal.SIGINT, self.handle_signal)
         self.startup_cleanup()
+
+        initial_game = detect_running_game(self.extra_game_processes)
+        self.game_was_running = initial_game is not None
+        if initial_game:
+            log(f"Started while game already running ({initial_game}) — staying active until manually stopped")
+
         next_toggle = time.monotonic()
         next_cfg_check = time.monotonic()
-        while self.proc.poll() is None:
+        next_game_check = time.monotonic() + 1.0
+
+        while self.proc.poll() is None and not self.stopping:
             now = time.monotonic()
             if now >= next_cfg_check:
                 self.load_config()
                 next_cfg_check = now + 1.5
+
+            if self.stop_on_game_launch and now >= next_game_check:
+                running_game = detect_running_game(self.extra_game_processes)
+                if running_game and not self.game_was_running:
+                    log(f"Game launched ({running_game}) — stopping pairing service cleanly")
+                    self.shutdown()
+                    sys.exit(0)
+                self.game_was_running = running_game is not None
+                next_game_check = now + 1.5
 
             is_open = self.open_remaining() > 0
             if is_open != self.was_open:
@@ -426,7 +510,8 @@ class BtGuard:
             for line in self.read_lines(0.25):
                 self.handle_line(line)
 
-        sys.exit(1)
+        self.shutdown()
+        sys.exit(0 if self.stopping else 1)
 
 if __name__ == "__main__":
     BtGuard().run()

@@ -56,8 +56,17 @@ def load_config():
 
 def write_config(controllers):
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    data = {}
+    if CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text())
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            pass
+    data["controllers"] = controllers
     tmp = CONFIG_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"controllers": controllers}, indent=2) + "\n")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(CONFIG_PATH)
 
 def bt_info(mac):

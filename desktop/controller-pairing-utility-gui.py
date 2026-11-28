@@ -106,7 +106,16 @@ def load_config():
 
 
 def write_config(controllers):
-    payload = json.dumps({"controllers": controllers}, indent=2) + "\n"
+    data = {}
+    if CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text())
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            pass
+    data["controllers"] = controllers
+    payload = json.dumps(data, indent=2) + "\n"
     return write_text_root(CONFIG_PATH, payload)
 
 

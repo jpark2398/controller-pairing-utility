@@ -1,4 +1,6 @@
 {
+  "stop_on_game_launch": true,
+  "extra_game_processes": [],
   "controllers": {
     "AA:BB:CC:DD:EE:01": {
       "alias": "SN30 Pro #1 (NS-Input)",

@@ -4,5 +4,6 @@ Name=Controller Pairing Utility
 Comment=Manage Bluetooth gamepad pairing, custom aliases, and favorites
 Exec=/usr/local/bin/controller-pairing-utility
 Icon=controller-pairing-utility
+StartupWMClass=controller-pairing-utility
 Terminal=false
 Categories=Game;Utility;Settings;
